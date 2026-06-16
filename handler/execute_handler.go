@@ -14,9 +14,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/snail8501/xxl-job-executor/constants"
-	"github.com/snail8501/xxl-job-executor/logger"
-	"github.com/snail8501/xxl-job-executor/transport"
+	"github.com/Silas-Zhu/xxl-job-executor/constants"
+	"github.com/Silas-Zhu/xxl-job-executor/logger"
+	"github.com/Silas-Zhu/xxl-job-executor/transport"
 )
 
 var scriptMap = map[string]string{
@@ -143,7 +143,7 @@ func (s *ScriptHandler) Execute(jobId int32, glueType string, runParam *JobRunPa
 	}
 	logPath := basePath + fmt.Sprintf("/%d", runParam.LogId) + ".log"
 	args := make([]string, 0)
-	//args = append(args, "-c")
+	// args = append(args, "-c")
 	// 放入脚本位置参数
 	args = append(args, runParam.JobTag)
 	// 执行参数

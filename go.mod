@@ -1,6 +1,6 @@
-module github.com/snail8501/xxl-job-executor
+module github.com/Silas-Zhu/xxl-job-executor
 
-go 1.22
+go 1.25
 
 require github.com/valyala/fasthttp v1.46.0
 

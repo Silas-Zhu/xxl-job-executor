@@ -15,9 +15,13 @@ type TriggerParam struct {
 	BroadcastTotal        int32  `json:"broadcastTotal"`        // 分片参数：总分片
 }
 
-type ReturnT struct {
-	Code    int32       `json:"code"`
-	Msg     string      `json:"msg"`
+type Response struct {
+	Code int32       `json:"code"`
+	Msg  *string     `json:"msg"`
+	Data interface{} `json:"data"`
+
+	// Content keeps short-term compatibility with xxl-job 2.4.x ReturnT.content.
+	// Remove it after all admins have migrated to xxl-job 3.x Response.data.
 	Content interface{} `json:"content"`
 }
 

@@ -2,9 +2,10 @@ package handler
 
 import (
 	"encoding/json"
-	"github.com/snail8501/xxl-job-executor/logger"
-	"github.com/snail8501/xxl-job-executor/transport"
 	"log"
+
+	"github.com/Silas-Zhu/xxl-job-executor/logger"
+	"github.com/Silas-Zhu/xxl-job-executor/transport"
 )
 
 type HttpRequestHandler struct{}

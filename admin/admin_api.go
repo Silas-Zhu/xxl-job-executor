@@ -3,10 +3,11 @@ package admin
 import (
 	"bytes"
 	"encoding/json"
-	"github.com/snail8501/xxl-job-executor/transport"
-	"io/ioutil"
+	"io"
 	"net/http"
 	"time"
+
+	"github.com/Silas-Zhu/xxl-job-executor/transport"
 )
 
 func ApiCallback(address string, accessToken map[string]string, callbackParam []*transport.HandleCallbackParam, timeout time.Duration) (respMap map[string]interface{}, err error) {
@@ -108,7 +109,7 @@ func RemoveJobExecutor(address string, accessToken map[string]string, param *tra
 
 func parseResponse(response *http.Response) (map[string]interface{}, error) {
 	var result map[string]interface{}
-	body, err := ioutil.ReadAll(response.Body)
+	body, err := io.ReadAll(response.Body)
 	if err == nil {
 		err = json.Unmarshal(body, &result)
 	}

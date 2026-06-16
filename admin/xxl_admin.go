@@ -1,12 +1,13 @@
 package admin
 
 import (
-	"github.com/snail8501/xxl-job-executor/executor"
-	"github.com/snail8501/xxl-job-executor/transport"
 	"log"
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/Silas-Zhu/xxl-job-executor/executor"
+	"github.com/Silas-Zhu/xxl-job-executor/transport"
 )
 
 type XxlAdminServer struct {
@@ -106,7 +107,7 @@ func (s *XxlAdminServer) requestAdminApi(op func(string, interface{}) bool, para
 	s.Addresses.Range(func(key, value interface{}) bool {
 		k := key.(string)
 		v := value.(*Address)
-		if v.Valid == 0 || v.Valid == 1 { //admin地址没有请求过或者有效时直接使用该地址
+		if v.Valid == 0 || v.Valid == 1 { // admin地址没有请求过或者有效时直接使用该地址
 			reqSuccess = op(k, param)
 			if reqSuccess {
 				if v.Valid == 0 {
@@ -116,7 +117,7 @@ func (s *XxlAdminServer) requestAdminApi(op func(string, interface{}) bool, para
 			} else {
 				s.setAddressValid(k, -1)
 			}
-		} else if reqTime-v.RequestTime > requestTime { //地址无效且上次请求时间少于10秒内暂时跳过
+		} else if reqTime-v.RequestTime > requestTime { // 地址无效且上次请求时间少于10秒内暂时跳过
 			reqSuccess = op(k, param)
 			if reqSuccess {
 				s.setAddressValid(k, 1)
@@ -128,7 +129,7 @@ func (s *XxlAdminServer) requestAdminApi(op func(string, interface{}) bool, para
 		return true
 	})
 
-	if !reqSuccess { //遍历所有有效admin地址仍然没有有效请求时
+	if !reqSuccess { // 遍历所有有效admin地址仍然没有有效请求时
 		s.Addresses.Range(func(key, value interface{}) bool {
 			k := key.(string)
 			v := value.(*Address)

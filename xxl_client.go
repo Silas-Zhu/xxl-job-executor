@@ -2,11 +2,12 @@ package xxl
 
 import (
 	"context"
-	"github.com/snail8501/xxl-job-executor/admin"
-	executor2 "github.com/snail8501/xxl-job-executor/executor"
-	"github.com/snail8501/xxl-job-executor/handler"
-	"github.com/snail8501/xxl-job-executor/logger"
-	"github.com/snail8501/xxl-job-executor/option"
+
+	"github.com/Silas-Zhu/xxl-job-executor/admin"
+	executor2 "github.com/Silas-Zhu/xxl-job-executor/executor"
+	"github.com/Silas-Zhu/xxl-job-executor/handler"
+	"github.com/Silas-Zhu/xxl-job-executor/logger"
+	"github.com/Silas-Zhu/xxl-job-executor/option"
 )
 
 type XxlClient struct {

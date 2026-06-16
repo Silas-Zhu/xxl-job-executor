@@ -2,13 +2,14 @@ package handler
 
 import (
 	"encoding/json"
-	"github.com/valyala/fasthttp"
 	"log"
 	"net/http"
 	"sync"
 
-	"github.com/snail8501/xxl-job-executor/admin"
-	"github.com/snail8501/xxl-job-executor/transport"
+	"github.com/valyala/fasthttp"
+
+	"github.com/Silas-Zhu/xxl-job-executor/admin"
+	"github.com/Silas-Zhu/xxl-job-executor/transport"
 )
 
 type RequestProcess struct {
@@ -77,54 +78,85 @@ func (r *RequestProcess) jobRunCallback(logId, logDatetime int64, runErr error) 
 
 func (r *RequestProcess) RequestProcess(ctx *fasthttp.RequestCtx) {
 	path := string(ctx.Request.URI().Path())
-	returnt := transport.ReturnT{
+	returnt := transport.Response{
 		Code: http.StatusOK,
-		Msg:  "success",
 	}
+
+	if string(ctx.Method()) != fasthttp.MethodPost {
+		returnt.Code = http.StatusInternalServerError
+		returnt.Msg = stringPtr("invalid request, HttpMethod not support.")
+		writeResponse(ctx, &returnt)
+		return
+	}
+
+	accessToken := r.adminServer.GetToken()
+	if accessToken != "" && string(ctx.Request.Header.Peek("XXL-JOB-ACCESS-TOKEN")) != accessToken {
+		returnt.Code = http.StatusInternalServerError
+		returnt.Msg = stringPtr("The access token is wrong.")
+		writeResponse(ctx, &returnt)
+		return
+	}
+
 	switch path {
+	case "/beat":
+		err := r.ReqHandler.Beat()
+		if err != nil {
+			returnt.Code = http.StatusInternalServerError
+			returnt.Msg = stringPtr(err.Error())
+		}
 	case "/idleBeat":
 		jobId, err := r.ReqHandler.IdleBeat(ctx.Request.Body())
 		if err != nil {
 			returnt.Code = http.StatusInternalServerError
-			returnt.Msg = err.Error()
-		} else {
-			if r.JobHandler.HasRunning(jobId) {
-				returnt.Code = http.StatusInternalServerError
-				returnt.Msg = "the server busy"
-			}
+			returnt.Msg = stringPtr(err.Error())
+		} else if r.JobHandler.HasRunning(jobId) {
+			returnt.Code = http.StatusInternalServerError
+			returnt.Msg = stringPtr("the server busy")
 		}
 	case "/log":
 		l, err := r.ReqHandler.Log(ctx.Request.Body())
 		if err != nil {
 			returnt.Code = http.StatusInternalServerError
-			returnt.Msg = err.Error()
+			returnt.Msg = stringPtr(err.Error())
 		} else {
+			returnt.Data = l
 			returnt.Content = l
 		}
 	case "/kill":
 		jobId, err := r.ReqHandler.Kill(ctx.Request.Body())
 		if err != nil {
 			returnt.Code = http.StatusInternalServerError
-			returnt.Msg = err.Error()
+			returnt.Msg = stringPtr(err.Error())
 		} else {
 			r.JobHandler.cancelJob(jobId)
 		}
-	default:
+	case "/run":
 		ta, err := r.ReqHandler.Run(ctx.Request.Body())
 		if err != nil {
 			log.Printf("PushJob. triggerParams: %+v\n", ta)
 			returnt.Code = http.StatusInternalServerError
-			returnt.Msg = err.Error()
+			returnt.Msg = stringPtr(err.Error())
 		}
 
 		if ta != nil {
 			go r.pushJob(ta)
 		}
+	default:
+		returnt.Code = http.StatusInternalServerError
+		returnt.Msg = stringPtr("invalid request, uri-mapping(" + path + ") not found.")
 	}
 
+	writeResponse(ctx, &returnt)
+	return
+}
+
+func writeResponse(ctx *fasthttp.RequestCtx, returnt *transport.Response) {
 	bytes, _ := json.Marshal(&returnt)
 	ctx.Success("application/json", bytes)
-	return
+}
+
+func stringPtr(s string) *string {
+	return &s
 }
 
 func (r *RequestProcess) RemoveRegisterExecutor() {
