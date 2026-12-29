@@ -1,194 +1,207 @@
 package admin
 
 import (
+	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
-	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/Silas-Zhu/xxl-job-executor/constants"
 	"github.com/Silas-Zhu/xxl-job-executor/executor"
 	"github.com/Silas-Zhu/xxl-job-executor/transport"
 )
 
+// XxlAdminServer 管理一组调度中心。首次注册后不要修改配置和鉴权头。
 type XxlAdminServer struct {
 	AccessToken map[string]string
 	Timeout     time.Duration
 	Addresses   sync.Map
 	Registry    *transport.RegistryParam
 	BeatTime    time.Duration
-	executor    *executor.Executor
+
+	executor      *executor.Executor
+	heartbeatMu   sync.Mutex
+	stopHeartbeat chan struct{}
+	closed        bool
+	unregisterErr error
 }
 
-const (
-	renewTimeWaring = 30 * time.Second
-	requestTime     = 10
-)
-
+// Address 发布后只读，更新时替换整个快照。
 type Address struct {
 	Valid       int
 	RequestTime int64
 }
 
-func NewAdminServer(addresses []string, timeout, beatTime time.Duration, executor *executor.Executor) *XxlAdminServer {
-	if len(addresses) == 0 {
-		panic("xxl admin address is null")
-	}
-
-	if beatTime >= renewTimeWaring {
-		log.Print("Waring! Risk of your executor can't be renewed")
-	}
-
-	s := &XxlAdminServer{
-		Timeout:   timeout,
-		BeatTime:  beatTime,
-		executor:  executor,
-		Addresses: sync.Map{},
-	}
-
-	for _, add := range addresses {
-		address := &Address{
-			Valid:       0,
-			RequestTime: time.Now().Unix(),
+// NewAdminServer 创建调度中心客户端，合并重复地址。
+func NewAdminServer(addresses []string, timeout, beatTime time.Duration, exec *executor.Executor) *XxlAdminServer {
+	s := &XxlAdminServer{Timeout: timeout, BeatTime: beatTime, executor: exec}
+	for _, address := range addresses {
+		address = strings.TrimRight(strings.TrimSpace(address), "/")
+		if address != "" {
+			s.Addresses.Store(address, &Address{})
 		}
-		s.Addresses.Store(add, address)
 	}
-
 	return s
 }
 
-func (s *XxlAdminServer) RegisterExecutor() {
-	if s.executor.AppName == "" {
-		panic("appName is executor name, it can't be null")
+// RegisterExecutor 完成首次注册。注册成功后才能发送续约。
+func (s *XxlAdminServer) RegisterExecutor() error {
+	s.heartbeatMu.Lock()
+	defer s.heartbeatMu.Unlock()
+	if s.closed {
+		return errors.New("executor is closed")
 	}
-
-	param := &transport.RegistryParam{
+	if s.stopHeartbeat != nil {
+		return errors.New("executor already registered")
+	}
+	if s.BeatTime <= 0 || s.Timeout <= 0 {
+		return errors.New("BeatTime and Timeout must be positive")
+	}
+	if s.executor == nil {
+		return errors.New("executor is required")
+	}
+	if token := s.GetToken(); token == "" || strings.TrimSpace(token) != token {
+		return errors.New("invalid AccessToken")
+	}
+	if name := s.GetAppName(); name == "" || strings.TrimSpace(name) != name || name != s.executor.AppName {
+		return errors.New("invalid AppName")
+	}
+	addr, err := s.executor.RegisterAddr()
+	if err != nil {
+		return fmt.Errorf("resolve executor address: %w", err)
+	}
+	registry := &transport.RegistryParam{
 		RegistryGroup: "EXECUTOR",
 		RegistryKey:   s.executor.AppName,
-		RegistryValue: s.executor.GetRegisterAddr(),
+		RegistryValue: addr,
 	}
-	s.Registry = param
-
-	hasValid := s.requestAdminApi(s.registerExe, s.Registry)
-	if !hasValid {
-		panic("register executor failed, please check xxl admin address or accessToken")
+	if err := s.request("registry", registry); err != nil {
+		return fmt.Errorf("register executor: %w", err)
 	}
+	s.Registry = registry
+	s.stopHeartbeat = make(chan struct{})
+	return nil
 }
 
+// AutoRegisterJobGroup 按 BeatTime 续约，注销时停止。
 func (s *XxlAdminServer) AutoRegisterJobGroup() {
-	s.Registry.RegistryValue = s.executor.GetRegisterAddr()
-	t := time.NewTicker(s.BeatTime)
+	s.heartbeatMu.Lock()
+	stop := s.stopHeartbeat
+	s.heartbeatMu.Unlock()
+	if stop == nil {
+		return
+	}
+	ticker := time.NewTicker(s.BeatTime)
+	defer ticker.Stop()
 	for {
 		select {
-		case <-t.C:
-			res := s.requestAdminApi(s.registerExe, s.Registry)
-			if !res {
-				log.Print("register job executor failed")
+		case <-stop:
+			return
+		case <-ticker.C:
+			s.heartbeatMu.Lock()
+			// 注销必须等待已发出的续约完成，且不能再发送新的续约。
+			if s.closed {
+				s.heartbeatMu.Unlock()
+				return
+			}
+			err := s.request("registry", s.Registry)
+			s.heartbeatMu.Unlock()
+			if err != nil {
+				log.Printf("xxl-job: heartbeat: %v", err)
 			}
 		}
 	}
 }
 
+// Unregister 停止续约并注销。并发调用会得到同一次注销的结果。
+func (s *XxlAdminServer) Unregister() error {
+	s.heartbeatMu.Lock()
+	defer s.heartbeatMu.Unlock()
+	s.closed = true
+	if s.stopHeartbeat != nil {
+		close(s.stopHeartbeat)
+		s.stopHeartbeat = nil
+		s.unregisterErr = s.request("registryRemove", s.Registry)
+	}
+	return s.unregisterErr
+}
+
+// RemoveRegisterExecutor 保留原有调用方式。需要处理注销失败时使用 Unregister。
 func (s *XxlAdminServer) RemoveRegisterExecutor() {
-	log.Print("remove job executor register")
-	s.requestAdminApi(s.removerRegister, s.Registry)
-}
-
-func (s *XxlAdminServer) CallbackAdmin(callbackParam []*transport.HandleCallbackParam) {
-	res := s.requestAdminApi(s.apiCallback, callbackParam)
-	if !res {
-		log.Print("job callback failed")
+	if err := s.Unregister(); err != nil {
+		log.Printf("xxl-job: unregister: %v", err)
 	}
 }
 
-// 使用有效地址请求，没有有效地址遍历调用
-func (s *XxlAdminServer) requestAdminApi(op func(string, interface{}) bool, param interface{}) bool {
-	reqTime := time.Now().Unix()
-	reqSuccess := false
-	s.Addresses.Range(func(key, value interface{}) bool {
-		k := key.(string)
-		v := value.(*Address)
-		if v.Valid == 0 || v.Valid == 1 { // admin地址没有请求过或者有效时直接使用该地址
-			reqSuccess = op(k, param)
-			if reqSuccess {
-				if v.Valid == 0 {
-					s.setAddressValid(k, 1)
-				}
-				return false
-			} else {
-				s.setAddressValid(k, -1)
-			}
-		} else if reqTime-v.RequestTime > requestTime { // 地址无效且上次请求时间少于10秒内暂时跳过
-			reqSuccess = op(k, param)
-			if reqSuccess {
-				s.setAddressValid(k, 1)
-				return false
-			} else {
-				s.setAddressValid(k, -1)
-			}
-		}
-		return true
-	})
+// CallbackAdmin 将执行结果发送至首个成功响应的调度中心。
+func (s *XxlAdminServer) CallbackAdmin(items []*transport.HandleCallbackParam) error {
+	return s.request("callback", transport.CallbackRequest{CallbackList: items})
+}
 
-	if !reqSuccess { // 遍历所有有效admin地址仍然没有有效请求时
-		s.Addresses.Range(func(key, value interface{}) bool {
-			k := key.(string)
-			v := value.(*Address)
-			reqSuccess = op(k, param)
-			if reqSuccess {
-				if v.Valid == 0 || v.Valid == -1 {
-					s.setAddressValid(k, 1)
-				}
-				return false
-			} else {
-				s.setAddressValid(k, -1)
+// 优先访问健康节点。所有健康节点失败时再尝试冷却中的节点，每个地址只访问一次。
+func (s *XxlAdminServer) request(action string, payload any) error {
+	if s.Timeout <= 0 {
+		return errors.New("admin client requires a positive timeout")
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("encode %s request: %w", action, err)
+	}
+	// 每次请求取当前 Timeout，连接池由 adminTransport 共享。
+	client := newHTTPClient(s.Timeout)
+	const cooldownSeconds = 10
+	now := time.Now().Unix()
+	var fallback []string
+	var failures []error
+	try := func(addr string) bool {
+		_, err := send(client, addr, action, s.AccessToken, data)
+		state := &Address{Valid: 1, RequestTime: time.Now().Unix()}
+		if err != nil {
+			state.Valid = -1
+			host := "<invalid address>"
+			if u, parseErr := url.Parse(addr); parseErr == nil && u.Host != "" {
+				host = u.Host
 			}
+			failures = append(failures, fmt.Errorf("%s on %s: %w", action, host, err))
+		}
+		s.Addresses.Store(addr, state)
+		return err == nil
+	}
+	var success bool
+	s.Addresses.Range(func(k, v any) bool {
+		addr, ok := k.(string)
+		state, valid := v.(*Address)
+		if !ok || !valid || state == nil {
+			failures = append(failures, errors.New("invalid admin address entry"))
 			return true
-		})
+		}
+		if state.Valid < 0 && now-state.RequestTime < cooldownSeconds {
+			fallback = append(fallback, addr)
+			return true
+		}
+		success = try(addr)
+		return !success
+	})
+	if success {
+		return nil
 	}
-	return reqSuccess
-}
-
-func (s *XxlAdminServer) registerExe(address string, param interface{}) bool {
-	resMap, err := RegisterJobExecutor(address, s.AccessToken, param.(*transport.RegistryParam), s.Timeout)
-	if err == nil && resMap["code"].(float64) == http.StatusOK {
-		return true
-	} else {
-		return false
-	}
-}
-
-func (s *XxlAdminServer) removerRegister(address string, param interface{}) bool {
-	resMap, err := RemoveJobExecutor(address, s.AccessToken, param.(*transport.RegistryParam), s.Timeout)
-	if err == nil && resMap["code"].(float64) == http.StatusOK {
-		return true
-	} else {
-		return false
-	}
-}
-
-func (s *XxlAdminServer) apiCallback(address string, param interface{}) bool {
-	resMap, err := ApiCallback(address, s.AccessToken, param.([]*transport.HandleCallbackParam), s.Timeout)
-	if err == nil && resMap["code"].(float64) == http.StatusOK {
-		return true
-	} else {
-		return false
-	}
-}
-
-func (s *XxlAdminServer) setAddressValid(address string, flag int) {
-	add, ok := s.Addresses.Load(address)
-	if ok {
-		address := add.(*Address)
-		address.Valid = flag
-		address.RequestTime = time.Now().Unix()
-	}
-}
-
-func (s *XxlAdminServer) GetToken() string {
-	if len(s.AccessToken) > 0 {
-		for _, v := range s.AccessToken {
-			return v
+	for _, addr := range fallback {
+		if try(addr) {
+			return nil
 		}
 	}
-	return ""
+	if len(failures) == 0 {
+		return errors.New("no admin address configured")
+	}
+	return errors.Join(failures...)
 }
+
+// GetToken 返回当前执行器使用的访问令牌。
+func (s *XxlAdminServer) GetToken() string { return s.AccessToken[constants.AccessTokenHeader] }
+
+// GetAppName 返回注册与鉴权使用的执行器组名。
+func (s *XxlAdminServer) GetAppName() string { return s.AccessToken[constants.AppNameHeader] }

@@ -1,8 +1,39 @@
-# v0.0.2
-+ 兼容 xxl-job 3.4.0
-+ 响应结构支持 Response.data，并短期保留 ReturnT.content 兼容 xxl-job 2.4.x
-+ 支持 /beat 独立路由和执行器侧 access token 校验
+# 版本记录
 
-# v0.0.1
-+ 兼容xxl-job 2.4.0
-+ 支持glue调用
+## v0.0.3
+
+- `/idleBeat` 在执行器关闭中、活动队列或待执行任务达到上限时返回忙碌，供调度中心选择其他节点。
+- 调度中心连接池恢复 30 秒 TCP 拨号超时。单次 HTTP 请求仍使用 `Timeout` 配置。
+- 业务函数返回时确定执行结果。后续错误格式化、日志写入和取消信号不会改变回调码。
+- 业务错误的 `Error()` 方法触发 panic 时，仍回调 `500`，并在执行说明中标明错误类型。
+- 从任务入队到日志写完，滚动日志只按完整行推进行号。结束后保留没有换行符的末行。
+- 注册前校验显式注册地址的长度、逗号分隔符、主机格式和端口范围。首次注册前设置的 `XxlAdminServer.Timeout` 对实际 HTTP 请求生效。
+- 保留业务错误原文，任务日志和调度中心的 `handleMsg` 均可查看。回调失败按日志 ID 独立记录，不影响后续关闭结果。
+- 使用标准库 `net/http`，移除 fasthttp 及其传递依赖。可通过 `ListenIP` 和 `AdvertiseURL` 指定监听与内网 HTTP 注册地址。
+- `AllowedScripts` 默认允许内置脚本，显式空切片禁用脚本。按任务隔离脚本文件。执行超时由调度中心控制，脚本输出直接写入任务日志。
+- 活动队列及待执行任务上限改为可选配置。保留 HTTP 请求体边界、重复鉴权头校验、日志目录隔离及远程日志分页。
+- 将队列、取消和去重统一交给 `JobHandler`。移除公开的 `handler.JobQueue`、`JobHandler.QueueMap` 和嵌入锁。直接操作队列的调用方请参考 [Go 接口迁移](README.md#go-接口迁移)。
+- 统一单地址和多地址请求的业务码校验。`XxlAdminServer.CallbackAdmin` 新增 `error` 返回值。
+- `/log` 按完整行分页，避免首条日志落盘前停止轮询。脚本写入和日志读写失败时保留文件关闭和清理错误。
+- 新增 `TryRegisterJob`、`Shutdown(ctx)` 和 `logger.Write`。支持检查注册冲突、限制关闭等待时间及处理日志写入错误。
+- `Close()` 等待回调完成，返回关闭 HTTP 服务和注销节点的错误。调度中心业务拒绝原因通过 `admin.ResponseError.Message` 提供。
+- Linux 和 macOS 上取消 GLUE 脚本时，同步终止该脚本进程组中的子进程。
+- 对接 XXL-JOB 3.5.0。任务下发接口改为 `/trigger`，回调请求体改为包含 `callbackList` 的对象。升级前请核对[滚动升级条件](README.md#滚动升级)。
+- 注册、续约、注销和回调均携带 AppName 和访问令牌。执行器同时校验这两项请求头。
+- 日志查询使用 `logDateTime`，响应通过 `data` 返回日志内容。
+- 修复 BEAN 任务未传递分片参数，导致 `GetSharding()` 返回 `0/0` 的问题。
+- 修复调用 `ExitApplication()` 注销后，心跳重新注册已下线节点的问题。
+- 修复并发触发时可能丢任务、重复执行、清空队列失效的问题。拒绝入队时直接报告调度失败，已接收的任务被终止或覆盖时分别回调失败。
+- 支持 `executorTimeout`。任务超时后取消上下文，回调业务码 `502`。业务函数自身返回的超时错误回调 `500`。
+- 修复参数值含等号时被截断、跨日任务日志写错目录、滚动日志跳行及遗漏末行的问题。可通过 `XXL_JOB_LOG_PATH` 调整日志目录。
+- `Run()` 在监听或注册失败时返回错误。`Close()` 自动注销并允许重复调用。直接使用 `admin` 或 `handler` 包的调用方须注意，`RegisterExecutor()` 新增了 `error` 返回值。
+
+## v0.0.2
+
+- 支持 XXL-JOB 3.4.0。
+- 响应支持 `Response.data`，保留 `ReturnT.content` 以兼容 XXL-JOB 2.4.x。
+- 增加独立的 `/beat` 路由和执行器侧访问令牌校验。
+
+## v0.0.1
+
+- 支持 XXL-JOB 2.4.0 和 GLUE 任务。

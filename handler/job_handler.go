@@ -1,222 +1,243 @@
+// Package handler 实现任务调度、阻塞策略及 BEAN 与脚本执行。
 package handler
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
-	"runtime/debug"
+	"slices"
+	"strings"
 	"sync"
-	"sync/atomic"
+	"time"
 
 	"github.com/Silas-Zhu/xxl-job-executor/constants"
-	"github.com/Silas-Zhu/xxl-job-executor/logger"
-	"github.com/Silas-Zhu/xxl-job-executor/queue"
 	"github.com/Silas-Zhu/xxl-job-executor/transport"
 )
 
+// JobHandlerFunc 处理单次 BEAN 任务。长任务应响应 ctx 的取消和截止时间。
 type JobHandlerFunc func(ctx context.Context) error
 
-type JobQueue struct {
-	JobId    int32
-	GlueType string
-	ExecuteHandler
-	CurrentJob *JobRunParam
-	Run        int32 // 0 stop, 1 run
-	Queue      *queue.Queue
-	Callback   func(int64, int64, error)
-}
-
+// JobRunParam 保存单次触发的参数。交给队列后，调用方不得修改这些字段。
 type JobRunParam struct {
 	LogId                 int64
 	LogDateTime           int64
 	JobName               string
 	JobTag                string
-	InputParam            map[string]interface{}
+	InputParam            map[string]any
 	ShardIdx              int32
 	ShardTotal            int32
 	CurrentCancelFunc     context.CancelFunc
 	ExecutorBlockStrategy string
+
+	timeout time.Duration
+	source  string
 }
 
-func (jq *JobQueue) StartJob() {
-	if atomic.CompareAndSwapInt32(&jq.Run, 0, 1) {
-		jq.asyRunJob()
-	}
-}
-
-func (jq *JobQueue) StopJob() bool {
-	return atomic.CompareAndSwapInt32(&jq.Run, 1, 0)
-}
-
-func (jq *JobQueue) asyRunJob() {
-	go func() {
-		for {
-			has, node := jq.Queue.Poll()
-			if !has {
-				jq.StopJob()
-				break
-			}
-
-			jq.CurrentJob = node.(*JobRunParam)
-			jq.Callback(jq.CurrentJob.LogId, jq.CurrentJob.LogDateTime, jq.safeExecute(jq.JobId, jq.GlueType, jq.CurrentJob))
-		}
-	}()
-}
-
-func (jq *JobQueue) safeExecute(jobId int32, glueType string, job *JobRunParam) (result error) {
-	defer func() {
-		if r := recover(); r != nil {
-			errMsg := fmt.Sprintf("Job execution panic: %v, JobId: %d, LogId: %d\nStack trace: %s",
-				r, jobId, job.LogId, debug.Stack())
-			ctx := context.WithValue(context.Background(), "jobParam", job)
-			logger.Info(ctx, errMsg)
-			result = fmt.Errorf("job execution failed: %v", r)
-		}
-	}()
-	return jq.Execute(jobId, glueType, job)
-}
-
+// JobHandler 按任务 ID 隔离执行队列。CallbackFunc 须在首次使用前设置，公开方法可并发调用。
 type JobHandler struct {
-	sync.RWMutex
+	// 以下策略在首次注册或入队前配置，运行期间只读。
+	AllowedScripts []string
+	MaxActiveJobs  int
+	MaxPendingJobs int
 
-	jobMap map[string]JobHandlerFunc
-
-	QueueMap map[int32]*JobQueue
-
+	mu           sync.RWMutex
+	active       int
+	pending      int
+	jobMap       map[string]*BeanHandler
+	queues       map[int32]*jobQueue
 	CallbackFunc func(int64, int64, error)
+	closed       bool
+	workers      sync.WaitGroup
+	activeLogs   sync.Map // logId -> logDateTime，从入队到执行结束或取消排队
 }
 
+// BeanJobLength 返回已注册的 BEAN 任务数量。
 func (j *JobHandler) BeanJobLength() int {
-	if j.jobMap == nil {
-		return 0
-	}
+	j.mu.RLock()
+	defer j.mu.RUnlock()
 	return len(j.jobMap)
 }
 
-func (j *JobHandler) RegisterJob(jobName string, function JobHandlerFunc) {
-	j.Lock()
-	defer j.Unlock()
-	if j.jobMap == nil {
-		j.jobMap = make(map[string]JobHandlerFunc)
-	} else {
-		_, ok := j.jobMap[jobName]
-		if ok {
-			panic("the job had already register, job name can't be repeated:" + jobName)
-		}
+// RegisterJob 适用于启动时静态注册。无效注册会触发 panic。
+func (j *JobHandler) RegisterJob(name string, fn JobHandlerFunc) {
+	if err := j.TryRegisterJob(name, fn); err != nil {
+		panic(err)
 	}
-	j.jobMap[jobName] = function
 }
 
-func (j *JobHandler) HasRunning(jobId int32) bool {
-	qu, has := j.QueueMap[jobId]
-	if has {
-		if qu.Run > 0 || qu.Queue.HasNext() {
-			return true
+// TryRegisterJob 注册失败时保留原处理函数并返回错误。
+func (j *JobHandler) TryRegisterJob(name string, fn JobHandlerFunc) error {
+	if strings.TrimSpace(name) == "" || fn == nil {
+		return errors.New("job name and handler are required")
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.closed {
+		return ErrStopping
+	}
+	if j.jobMap == nil {
+		j.jobMap = make(map[string]*BeanHandler)
+	}
+	if _, exists := j.jobMap[name]; exists {
+		return fmt.Errorf("%w: %q", ErrDuplicateHandler, name)
+	}
+	j.jobMap[name] = &BeanHandler{RunFunc: fn}
+	return nil
+}
+
+// HasRunning 报告任务是否正在执行或等待执行。
+func (j *JobHandler) HasRunning(jobID int32) bool {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	return j.queues[jobID] != nil
+}
+
+// 空闲检测只反映当前状态，不为后续触发预留名额。
+func (j *JobHandler) checkIdle(jobID int32) error {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	if j.closed {
+		return ErrStopping
+	}
+	if j.queues[jobID] != nil {
+		return errors.New("job is busy")
+	}
+	if j.pendingFullLocked() || j.activeFullLocked() {
+		return ErrCapacity
+	}
+	return nil
+}
+
+func (j *JobHandler) pendingFullLocked() bool {
+	return j.MaxPendingJobs > 0 && j.pending >= j.MaxPendingJobs
+}
+
+func (j *JobHandler) activeFullLocked() bool {
+	return j.MaxActiveJobs > 0 && j.active >= j.MaxActiveJobs
+}
+
+func (j *JobHandler) handlerFor(t *transport.TriggerParam) (contextHandler, error) {
+	if t.GlueType != "BEAN" {
+		if j.AllowedScripts != nil && !slices.Contains(j.AllowedScripts, t.GlueType) {
+			return nil, errors.New("script type is not enabled")
 		}
+		return &ScriptHandler{}, nil
+	}
+	j.mu.RLock()
+	bean := j.jobMap[t.ExecutorHandler]
+	j.mu.RUnlock()
+	if bean == nil {
+		return nil, fmt.Errorf("unknown BEAN handler %q", t.ExecutorHandler)
+	}
+	return bean, nil
+}
+
+func (j *JobHandler) validateConfig() error {
+	if j.MaxActiveJobs < 0 || j.MaxPendingJobs < 0 {
+		return errors.New("job limits must not be negative")
+	}
+	for _, glue := range j.AllowedScripts {
+		if _, ok := scripts[glue]; !ok {
+			return errors.New("invalid allowed script type")
+		}
+	}
+	return nil
+}
+
+func validateTrigger(t *transport.TriggerParam) error {
+	if t == nil || t.JobId <= 0 || t.LogId <= 0 || t.LogDateTime <= 0 {
+		return errors.New("invalid jobId, logId or logDateTime")
+	}
+	return nil
+}
+
+// PutJobToQueue 只在入队成功时返回 nil。
+// 入队、启动和空队列移除共用同一把锁。参数解析、任务执行和回调均在锁外完成。
+func (j *JobHandler) PutJobToQueue(t *transport.TriggerParam) error {
+	if err := validateTrigger(t); err != nil {
+		return err
+	}
+	h, err := j.handlerFor(t)
+	if err != nil {
+		return err
+	}
+	job, err := h.ParseJob(t)
+	if err != nil {
+		return err
+	}
+
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.closed {
+		return ErrStopping
+	}
+	if j.pendingFullLocked() {
+		return ErrCapacity
+	}
+	old := j.queues[t.JobId]
+	if old != nil {
+		if old.ids[t.LogId] {
+			return fmt.Errorf("duplicate trigger logId %d", t.LogId)
+		}
+		if old.matches(t) {
+			switch t.ExecutorBlockStrategy {
+			case constants.DiscardLater:
+				return &ExecutorBlockStrategyErr{msg: "job is busy, trigger discarded"}
+			case constants.CoverEarly:
+				// 旧消费者负责上报被取消的任务。
+			default:
+				j.enqueue(old, job)
+				return nil
+			}
+		}
+	}
+	// 先预留容量，拒绝覆盖请求时不能误杀当前任务。
+	if j.activeFullLocked() {
+		return ErrCapacity
+	}
+	if old != nil {
+		old.cancel()
+	}
+	j.active++
+
+	ctx, cancel := context.WithCancel(context.Background())
+	q := &jobQueue{
+		id:      t.JobId,
+		name:    t.ExecutorHandler,
+		glue:    t.GlueType,
+		version: t.GlueUpdatetime,
+		handler: h,
+		cancel:  cancel,
+		ids:     make(map[int64]bool),
+	}
+	j.enqueue(q, job)
+	if j.queues == nil {
+		j.queues = make(map[int32]*jobQueue)
+	}
+	j.queues[q.id] = q
+	j.workers.Go(func() { j.consume(ctx, q) })
+	return nil
+}
+
+// CancelJob 取消指定任务及其排队记录。返回值表示是否找到活动队列。
+func (j *JobHandler) CancelJob(jobID int32) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if q := j.queues[jobID]; q != nil {
+		q.cancel()
+		delete(j.queues, jobID)
+		return true
 	}
 	return false
 }
 
-func (j *JobHandler) PutJobToQueue(trigger *transport.TriggerParam) (err error) {
-	qu, has := j.QueueMap[trigger.JobId] // map value是地址，读不加锁
-	if has {
-		if trigger.ExecutorBlockStrategy == constants.DiscardLater {
-			if atomic.LoadInt32(&qu.Run) == 1 {
-				// 丢弃本次调度
-				return &ExecutorBlockStrategyErr{
-					msg: "job正在执行，丢弃本地调度",
-				}
-			}
-		} else if trigger.ExecutorBlockStrategy == constants.CoverEarly {
-			if atomic.LoadInt32(&qu.Run) == 1 {
-				// 杀掉队列中的任务
-				j.cancelJob(trigger.JobId)
-				goto initQueue
-			}
-		}
-		runParam, err := qu.ParseJob(trigger)
-		if err != nil {
-			return err
-		}
-		err = qu.Queue.Put(runParam)
-		if err == nil {
-			qu.StartJob()
-			return err
-		}
-		return err
+// Stop 禁止注册和入队，取消所有已接收的任务，不等待回调。
+func (j *JobHandler) Stop() {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.closed = true
+	for _, q := range j.queues {
+		q.cancel()
 	}
-
-initQueue:
-	j.Lock() // 任务map初始化锁
-	defer j.Unlock()
-
-	jobQueue := &JobQueue{
-		GlueType: trigger.GlueType,
-		JobId:    trigger.JobId,
-		Callback: j.CallbackFunc,
-	}
-	if trigger.ExecutorHandler != "" {
-		if j.jobMap == nil && len(j.jobMap) <= 0 {
-			return errors.New("bean job handler not found")
-		}
-		fun, ok := j.jobMap[trigger.ExecutorHandler]
-		if !ok {
-			return errors.New("bean job handler not found")
-		}
-
-		jobQueue.ExecuteHandler = &BeanHandler{
-			RunFunc: fun,
-		}
-	} else {
-		jobQueue.ExecuteHandler = &ScriptHandler{}
-	}
-
-	runParam, err := jobQueue.ParseJob(trigger)
-	if err != nil {
-		return err
-	}
-	q := queue.NewQueue()
-	err = q.Put(runParam)
-	if err != nil {
-		return err
-	}
-
-	jobQueue.Queue = q
-	j.QueueMap[trigger.JobId] = jobQueue
-	jobQueue.StartJob()
-	return err
-}
-
-func (j *JobHandler) cancelJob(jobId int32) {
-	queue, has := j.QueueMap[jobId]
-	if has {
-		log.Print("job be canceled, id:", jobId)
-		res := queue.StopJob()
-		if res {
-			if queue.CurrentJob != nil && queue.CurrentJob.CurrentCancelFunc != nil {
-				queue.CurrentJob.CurrentCancelFunc()
-
-				go func() {
-					jobParam := make(map[string]map[string]interface{})
-					logParam := make(map[string]interface{})
-					logParam["logId"] = queue.CurrentJob.LogId
-					logParam["jobId"] = jobId
-					logParam["jobName"] = queue.CurrentJob.JobName
-					logParam["jobFunc"] = queue.CurrentJob.JobTag
-					jobParam["logParam"] = logParam
-					ctx := context.WithValue(context.Background(), "jobParam", jobParam)
-					logger.Info(ctx, "job canceled by admin!")
-				}()
-			}
-			if queue.Queue != nil {
-				queue.Queue.Clear()
-			}
-		}
-	}
-}
-
-func (j *JobHandler) clearJob() {
-	j.jobMap = map[string]JobHandlerFunc{}
-	j.QueueMap = make(map[int32]*JobQueue)
+	clear(j.queues)
 }

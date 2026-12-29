@@ -1,5 +1,7 @@
+// Package transport 定义 XXL-JOB 3.5.0 的 JSON 请求和响应结构。
 package transport
 
+// TriggerParam 描述一次调度，JobId 标识任务，LogId 标识本次触发。
 type TriggerParam struct {
 	JobId                 int32  `json:"jobId"`                 // 任务ID
 	ExecutorHandler       string `json:"executorHandler"`       // 任务标识
@@ -15,31 +17,39 @@ type TriggerParam struct {
 	BroadcastTotal        int32  `json:"broadcastTotal"`        // 分片参数：总分片
 }
 
+// Response 的 Code 是 XXL-JOB 业务码，与 HTTP 状态码独立。
 type Response struct {
-	Code int32       `json:"code"`
-	Msg  *string     `json:"msg"`
-	Data interface{} `json:"data"`
+	Code int32   `json:"code"`
+	Msg  *string `json:"msg"`
+	Data any     `json:"data"`
 
-	// Content keeps short-term compatibility with xxl-job 2.4.x ReturnT.content.
-	// Remove it after all admins have migrated to xxl-job 3.x Response.data.
-	Content interface{} `json:"content"`
+	// Deprecated: 3.5 uses Data.
+	Content any `json:"content,omitempty"`
 }
 
+// CallbackRequest 包装同一执行器组的执行结果列表。
+type CallbackRequest struct {
+	CallbackList []*HandleCallbackParam `json:"callbackList"`
+}
+
+// HandleCallbackParam 使用触发时的日志 ID 和毫秒时间戳关联调度记录。
 type HandleCallbackParam struct {
 	LogId      int64  `json:"logId"`
-	LogDateTim int64  `json:"logDateTim"`
+	LogDateTim int64  `json:"logDateTime"`
 	Code       int32  `json:"handleCode"`
 	Msg        string `json:"handleMsg"`
 }
 
+// RegistryParam 是注册、续约和注销共用的节点标识。
 type RegistryParam struct {
 	RegistryGroup string `json:"registryGroup"`
 	RegistryKey   string `json:"registryKey"`
 	RegistryValue string `json:"registryValue"`
 }
 
+// LogRequest 使用从 1 开始的行号查询任务日志。
 type LogRequest struct {
-	LogDateTim  int64 `json:"logDateTim"`
+	LogDateTim  int64 `json:"logDateTime"`
 	LogId       int64 `json:"logId"`
 	FromLineNum int32 `json:"fromLineNum"`
 }

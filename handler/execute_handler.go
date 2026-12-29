@@ -4,253 +4,238 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
-	"github.com/Silas-Zhu/xxl-job-executor/constants"
+	"github.com/Silas-Zhu/xxl-job-executor/internal/jobctx"
 	"github.com/Silas-Zhu/xxl-job-executor/logger"
 	"github.com/Silas-Zhu/xxl-job-executor/transport"
 )
 
-var scriptMap = map[string]string{
-	"GLUE_SHELL":      ".sh",
-	"GLUE_PYTHON":     ".py",
-	"GLUE_PHP":        ".php",
-	"GLUE_NODEJS":     ".js",
-	"GLUE_POWERSHELL": ".ps1",
-}
-
-var scriptCmd = map[string]string{
-	"GLUE_SHELL":      "bash",
-	"GLUE_PYTHON":     "python3",
-	"GLUE_PHP":        "php",
-	"GLUE_NODEJS":     "node",
-	"GLUE_POWERSHELL": "powershell",
-}
-
+// ExecuteHandler 将调度请求解析为执行参数，并执行一次任务。
 type ExecuteHandler interface {
-	ParseJob(trigger *transport.TriggerParam) (runParam *JobRunParam, err error)
-	Execute(jobId int32, glueType string, runParam *JobRunParam) error
+	ParseJob(*transport.TriggerParam) (*JobRunParam, error)
+	Execute(jobID int32, glueType string, job *JobRunParam) error
 }
 
-type ScriptHandler struct {
-	sync.RWMutex
+func newJob(t *transport.TriggerParam, tag string) *JobRunParam {
+	return &JobRunParam{
+		LogId:                 t.LogId,
+		LogDateTime:           t.LogDateTime,
+		JobName:               t.ExecutorHandler,
+		JobTag:                tag,
+		ShardIdx:              t.BroadcastIndex,
+		ShardTotal:            t.BroadcastTotal,
+		ExecutorBlockStrategy: t.ExecutorBlockStrategy,
+		timeout:               time.Duration(t.ExecutorTimeout) * time.Second,
+	}
 }
 
-// ParseJob 根据trigger参数获取JobRun参数
-func (s *ScriptHandler) ParseJob(trigger *transport.TriggerParam) (jobParam *JobRunParam, err error) {
-	suffix, ok := scriptMap[trigger.GlueType]
-	if !ok {
-		logParam := make(map[string]interface{})
-		logParam["logId"] = trigger.LogId
-		logParam["jobId"] = trigger.JobId
-
-		jobParamMap := make(map[string]map[string]interface{})
-		jobParamMap["logParam"] = logParam
-		ctx := context.WithValue(context.Background(), "jobParam", jobParamMap)
-
-		var msg string
-		gluePrefixLen := constants.GluePrefixLen
-		if len(trigger.GlueType) > gluePrefixLen {
-			scriptType := strings.ToLower(trigger.GlueType[gluePrefixLen:])
-			msg = "暂不支持 " + scriptType + " 脚本"
-		} else {
-			msg = "GlueType 格式无效，无法解析脚本类型"
-		}
-
-		logger.Info(ctx, "job parse error:", msg)
-		return jobParam, errors.New(msg)
+// 计时从出队开始，排队和网络回调不占用执行时间。
+func (job *JobRunParam) newContext(parent context.Context, jobID int32) (context.Context, context.CancelFunc) {
+	ctx := jobctx.With(parent, jobctx.Data{
+		JobID:   jobID,
+		JobName: job.JobName,
+		JobFunc: job.JobTag,
+		LogID:   job.LogId,
+		LogTime: job.LogDateTime,
+		Index:   job.ShardIdx,
+		Total:   job.ShardTotal,
+		Input:   job.InputParam,
+	})
+	if job.timeout > 0 {
+		return context.WithTimeout(ctx, job.timeout)
 	}
-
-	path := fmt.Sprintf("%s%d_%d%s", constants.GlueSourcePath, trigger.JobId, trigger.GlueUpdatetime, suffix)
-	_, err = os.Stat(path)
-	if err != nil && os.IsNotExist(err) {
-		log.Printf("script file not exist,need create. jobId:%d,content:%s\n", trigger.JobId, trigger.GlueSource)
-		s.Lock()
-		defer s.Unlock()
-		file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0750)
-		if err != nil && os.IsNotExist(err) {
-			err = os.MkdirAll(constants.GlueSourcePath, os.ModePerm)
-			if err == nil {
-				file, err = os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0750)
-				if err != nil {
-					return jobParam, err
-				}
-			}
-		}
-
-		if file != nil {
-			defer file.Close()
-			res, err := file.Write([]byte(trigger.GlueSource))
-			if err != nil {
-				return jobParam, err
-			}
-			if res <= 0 {
-				return jobParam, errors.New("write script file failed")
-			}
-		}
-	}
-
-	inputParam := make(map[string]interface{})
-	if trigger.ExecutorParams != "" {
-		inputParam["param"] = trigger.ExecutorParams
-	}
-
-	jobParam = &JobRunParam{
-		LogId:                 trigger.LogId,
-		LogDateTime:           trigger.LogDateTime,
-		JobName:               trigger.ExecutorHandler,
-		JobTag:                path,
-		InputParam:            inputParam,
-		ExecutorBlockStrategy: trigger.ExecutorBlockStrategy,
-	}
-	if trigger.BroadcastTotal > 0 {
-		jobParam.ShardIdx = trigger.BroadcastIndex
-		jobParam.ShardTotal = trigger.BroadcastTotal
-	}
-	return jobParam, nil
+	return context.WithCancel(ctx)
 }
 
-func (s *ScriptHandler) Execute(jobId int32, glueType string, runParam *JobRunParam) error {
-	logParam := make(map[string]interface{})
-	logParam["logId"] = runParam.LogId
-	logParam["jobId"] = jobId
-	logParam["jobName"] = runParam.JobName
-	logParam["jobFunc"] = runParam.JobTag
-
-	shardParam := make(map[string]interface{})
-	shardParam["shardingIdx"] = runParam.ShardIdx
-	shardParam["shardingTotal"] = runParam.ShardTotal
-
-	jobParam := make(map[string]map[string]interface{})
-	jobParam["logParam"] = logParam
-	jobParam["inputParam"] = runParam.InputParam
-	jobParam["sharding"] = shardParam
-	ctx := context.WithValue(context.Background(), "jobParam", jobParam)
-
-	basePath := logger.GetLogPath(time.Now())
-	if _, err := os.Stat(basePath); os.IsNotExist(err) {
-		s.Lock()
-		os.MkdirAll(basePath, os.ModePerm)
-		s.Unlock()
-	}
-	logPath := basePath + fmt.Sprintf("/%d", runParam.LogId) + ".log"
-	args := make([]string, 0)
-	// args = append(args, "-c")
-	// 放入脚本位置参数
-	args = append(args, runParam.JobTag)
-	// 执行参数
-	var parameters string
-	if len(runParam.InputParam) > 0 {
-		ps, ok := runParam.InputParam["param"]
-		if ok {
-			parameters = ps.(string)
-		}
-	}
-	args = append(args, parameters)
-	args = append(args, strconv.Itoa(int(runParam.ShardIdx)))
-	args = append(args, strconv.Itoa(int(runParam.ShardTotal)))
-
-	cancelCtx, canFun := context.WithCancel(context.Background())
-	defer canFun()
-
-	runParam.CurrentCancelFunc = canFun
-	cmd := exec.CommandContext(cancelCtx, scriptCmd[glueType], args...)
-	logger.Info(ctx, fmt.Sprintf("Script Execute. jobId:%d,logPath:%s,cmd:%s", jobId, logPath, strings.Join(args, " ")))
-	// 文件需要append属性
-	f, _ := os.OpenFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_SYNC|os.O_APPEND, 0755)
-	defer f.Close()
-	cmd.Stdout = f
-	cmd.Stderr = f
-	if err := cmd.Run(); err != nil {
-		logger.Info(ctx, "run script job err:", err)
-		return err
-	}
-	return nil
+// 队列统一管理取消与超时。直接调用 Execute 的旧代码仍由执行函数创建上下文。
+type contextHandler interface {
+	ParseJob(*transport.TriggerParam) (*JobRunParam, error)
+	execute(context.Context, string, *JobRunParam) error
 }
 
+func executeDirect(h contextHandler, jobID int32, glueType string, job *JobRunParam) error {
+	if job == nil {
+		return errors.New("missing job parameters")
+	}
+	ctx, cancel := job.newContext(context.Background(), jobID)
+	defer cancel()
+	job.CurrentCancelFunc = cancel
+	err := runJob(ctx, h, glueType, job)
+	if cause := ctx.Err(); cause != nil {
+		err = cause
+	}
+	logJobFailure(ctx, err)
+	return err
+}
+
+// BeanHandler 将 BEAN 调度请求交给已注册的 Go 函数。
 type BeanHandler struct {
 	RunFunc JobHandlerFunc
 }
 
-func (b *BeanHandler) ParseJob(trigger *transport.TriggerParam) (jobParam *JobRunParam, err error) {
-	if b.RunFunc == nil {
-		return jobParam, errors.New("job run function not found")
+// ParseJob 按逗号分隔参数，仅首个等号分隔键和值。
+func (b *BeanHandler) ParseJob(t *transport.TriggerParam) (*JobRunParam, error) {
+	if t == nil {
+		return nil, errors.New("empty trigger")
 	}
-
-	inputParam := make(map[string]interface{})
-	if trigger.ExecutorParams != "" {
-		params := strings.Split(trigger.ExecutorParams, ",")
-		if len(params) > 0 {
-			for _, param := range params {
-				if param != "" {
-					jobP := strings.Split(param, "=")
-					if len(jobP) > 1 {
-						inputParam[jobP[0]] = jobP[1]
-					}
-				}
-			}
+	if b.RunFunc == nil {
+		return nil, errors.New("missing BEAN handler")
+	}
+	job := newJob(t, runtime.FuncForPC(reflect.ValueOf(b.RunFunc).Pointer()).Name())
+	job.InputParam = make(map[string]any)
+	for pair := range strings.SplitSeq(t.ExecutorParams, ",") {
+		if key, value, ok := strings.Cut(pair, "="); ok {
+			job.InputParam[key] = value
 		}
 	}
-
-	funName := getFunctionName(b.RunFunc)
-	jobParam = &JobRunParam{
-		LogId:                 trigger.LogId,
-		LogDateTime:           trigger.LogDateTime,
-		JobName:               trigger.ExecutorHandler,
-		JobTag:                funName,
-		InputParam:            inputParam,
-		ExecutorBlockStrategy: trigger.ExecutorBlockStrategy,
-	}
-	return jobParam, err
+	return job, nil
 }
 
-func (b *BeanHandler) Execute(jobId int32, _ string, runParam *JobRunParam) (err error) {
-	logParam := make(map[string]interface{})
-	logParam["logId"] = runParam.LogId
-	logParam["jobId"] = jobId
-	logParam["jobName"] = runParam.JobName
-	logParam["jobFunc"] = runParam.JobTag
+// Execute 直接执行一次 BEAN 任务，业务 panic 会转换为执行错误。
+func (b *BeanHandler) Execute(jobID int32, glueType string, job *JobRunParam) error {
+	return executeDirect(b, jobID, glueType, job)
+}
 
-	shardParam := make(map[string]interface{})
-	shardParam["shardingIdx"] = runParam.ShardIdx
-	shardParam["shardingTotal"] = runParam.ShardTotal
+func (b *BeanHandler) execute(ctx context.Context, _ string, _ *JobRunParam) error {
+	if b.RunFunc == nil {
+		return errors.New("missing BEAN handler")
+	}
+	return b.RunFunc(ctx)
+}
 
-	jobParam := make(map[string]map[string]interface{})
-	jobParam["logParam"] = logParam
-	jobParam["inputParam"] = runParam.InputParam
-	jobParam["sharding"] = shardParam
+func logJobFailure(ctx context.Context, err error) {
+	if err != nil {
+		logger.Info(ctx, "job failed: ", jobErrorMessage(err))
+	}
+}
 
-	valueCtx, canFun := context.WithCancel(context.Background())
-	defer canFun()
-
-	runParam.CurrentCancelFunc = canFun
-	ctx := context.WithValue(valueCtx, "jobParam", jobParam)
-	// add recover
+// 只执行任务并处理 panic，结果确定前不做错误格式化或日志 IO。
+func runJob(ctx context.Context, h contextHandler, glue string, job *JobRunParam) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	defer func() {
-		r := recover()
-		if r != nil {
-			err = errors.New(fmt.Sprintf("panic:%v", r))
-			logger.Info(ctx, "job run failed! msg:", err.Error())
+		if v := recover(); v != nil {
+			err = fmt.Errorf("job panic: %v", v)
 		}
 	}()
-
-	err = b.RunFunc(ctx)
-	if err != nil {
-		logger.Info(ctx, "job run failed! msg:", err.Error())
-		return
-	}
-
-	return
+	return h.execute(ctx, glue, job)
 }
 
-func getFunctionName(i interface{}) string {
-	return runtime.FuncForPC(reflect.ValueOf(i).Pointer()).Name()
+var scripts = map[string]struct{ command, suffix string }{
+	"GLUE_SHELL":      {"bash", ".sh"},
+	"GLUE_PYTHON":     {"python3", ".py"},
+	"GLUE_NODEJS":     {"node", ".js"},
+	"GLUE_PHP":        {"php", ".php"},
+	"GLUE_POWERSHELL": {"pwsh", ".ps1"},
+}
+
+// ScriptHandler 通过本机解释器执行受支持的 GLUE 脚本。
+type ScriptHandler struct{}
+
+// ParseJob 校验脚本类型和内容，等待任务出队后再写入文件。
+func (s *ScriptHandler) ParseJob(t *transport.TriggerParam) (*JobRunParam, error) {
+	if t == nil {
+		return nil, errors.New("empty trigger")
+	}
+	_, ok := scripts[t.GlueType]
+	if !ok {
+		return nil, fmt.Errorf("unsupported glueType %q", t.GlueType)
+	}
+	if t.GlueSource == "" {
+		return nil, errors.New("empty script")
+	}
+	job := newJob(t, t.GlueType)
+	job.source = t.GlueSource
+	job.InputParam = map[string]any{"param": t.ExecutorParams}
+	return job, nil
+}
+
+// 每次执行使用独占文件。文件名不接受请求参数或外部修改的 JobTag。
+func writeScript(source, suffix string) (string, error) {
+	dir, err := filepath.Abs(logger.BasePath())
+	if err != nil {
+		return "", err
+	}
+	file, err := os.CreateTemp(dir, ".glue-*"+suffix)
+	if err != nil {
+		return "", err
+	}
+	_, writeErr := file.WriteString(source)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return "", errors.Join(err, os.Remove(file.Name()))
+	}
+	return file.Name(), nil
+}
+
+// 脚本不继承宿主业务的令牌、数据库配置或解释器启动选项。
+func scriptEnv() []string {
+	env := make([]string, 0, 4)
+	for _, key := range []string{"PATH", "LANG", "TZ", "SystemRoot"} {
+		if value, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+value)
+		}
+	}
+	return env
+}
+
+// Execute 将原始参数、分片序号和总数分别作为独立参数传入解释器。
+func (s *ScriptHandler) Execute(jobID int32, glueType string, job *JobRunParam) error {
+	return executeDirect(s, jobID, glueType, job)
+}
+
+func (s *ScriptHandler) execute(ctx context.Context, glueType string, job *JobRunParam) (err error) {
+	spec, ok := scripts[glueType]
+	if !ok {
+		return fmt.Errorf("unsupported glueType %q", glueType)
+	}
+	if job.source == "" {
+		return errors.New("empty script")
+	}
+	param, ok := job.InputParam["param"].(string)
+	if !ok {
+		return errors.New("invalid script parameter")
+	}
+	out, err := logger.OpenLog(job.LogDateTime, job.LogId)
+	if err != nil {
+		return fmt.Errorf("open script log: %w", err)
+	}
+	defer func() {
+		if closeErr := out.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close script log: %w", closeErr))
+		}
+	}()
+	path, err := writeScript(job.source, spec.suffix)
+	if err != nil {
+		return fmt.Errorf("write script: %w", err)
+	}
+	defer func() {
+		if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			err = errors.Join(err, fmt.Errorf("remove script: %w", removeErr))
+		}
+	}()
+	command := spec.command
+	if command == "pwsh" {
+		if _, err := exec.LookPath(command); errors.Is(err, exec.ErrNotFound) {
+			command = "powershell"
+		}
+	}
+	cmd := exec.CommandContext(ctx, command, path, param,
+		strconv.Itoa(int(job.ShardIdx)), strconv.Itoa(int(job.ShardTotal)))
+	cmd.Env = scriptEnv()
+	configureScriptProcess(cmd)
+	cmd.Stdout, cmd.Stderr = out, out
+	logger.Info(ctx, "running ", glueType)
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("run %s: %w", glueType, err)
+	}
+	return nil
 }
